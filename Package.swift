@@ -17,9 +17,11 @@ var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/apple/swift-algorithms", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-collections", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-argument-parser", .upToNextMajor(from: "1.0.0")),
-    .package(url: "https://github.com/ensan-hcl/swift-tokenizers", from: "0.0.1")
+    // PATCHED: Use local patched version of swift-tokenizers
+    .package(path: "../swift-tokenizers")
 ]
 
+// PATCHED: EfficientNGram dependencies with local swift-tokenizers
 var efficientNGramDependencies: [Target.Dependency] = [
     .product(name: "Transformers", package: "swift-tokenizers")
 ]
@@ -42,6 +44,7 @@ var targets: [Target] = [
         resources: [],
         swiftSettings: swiftSettings
     ),
+    // PATCHED: EfficientNGram with patched swift-tokenizers
     .target(
         name: "EfficientNGram",
         dependencies: efficientNGramDependencies,
@@ -140,7 +143,11 @@ if checkObjcAvailability() {
 #endif
 
 #if os(Windows) || os(Linux)
-let llamaCppTarget: Target = .systemLibrary(name: "llama.cpp")
+let llamaCppTarget: Target = .systemLibrary(
+    name: "llama",
+    path: "Sources/llama.cpp",
+    providers: []
+)
 #else
 let llamaCppTarget: Target = .binaryTarget(
     name: "llama.cpp",
@@ -156,10 +163,18 @@ targets.append(
         dependencies: [
             "SwiftUtils",
             .target(name: "EfficientNGram"),
-            .target(name: "llama.cpp", condition: .when(traits: ["Zenzai", "ZenzaiCPU"])),
+            .target(name: "llama", condition: .when(traits: ["Zenzai", "ZenzaiCPU"])),
             .product(name: "Collections", package: "swift-collections"),
         ],
-        swiftSettings: swiftSettings
+        swiftSettings: swiftSettings,
+        linkerSettings: [
+            .linkedLibrary("llama", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .linkedLibrary("ggml", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .linkedLibrary("ggml-base", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .linkedLibrary("ggml-cpu", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .linkedLibrary("ggml-vulkan", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .unsafeFlags(["-Llib/windows"], .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"]))
+        ]
     )
 )
 
