@@ -17,7 +17,8 @@ var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/apple/swift-algorithms", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-collections", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-argument-parser", .upToNextMajor(from: "1.0.0")),
-    .package(url: "https://github.com/ensan-hcl/swift-tokenizers", from: "0.0.1")
+    // PATCHED: Use Windows-patched fork of swift-transformers (upstream-based)
+    .package(url: "https://github.com/unok/swift-tokenizers.git", branch: "windows-upstream-patch")
 ]
 
 var efficientNGramDependencies: [Target.Dependency] = [
@@ -140,7 +141,15 @@ if checkObjcAvailability() {
 #endif
 
 #if os(Windows) || os(Linux)
-let llamaCppTarget: Target = .systemLibrary(name: "llama.cpp")
+let llamaCppTarget: Target = .systemLibrary(
+    name: "llama",
+    path: "Sources/llama.cpp",
+    providers: []
+)
+let llamaCppDependency: Target.Dependency = .target(
+    name: "llama",
+    condition: .when(traits: ["Zenzai", "ZenzaiCPU"])
+)
 #else
 // b4846 is intentionally pinned instead of b9637-azookey.1.
 // On iOS devices, Direct input was fast at 0e67a1f (b4846), regressed at the
@@ -158,6 +167,10 @@ let llamaCppTarget: Target = .binaryTarget(
     url: "https://github.com/azooKey/llama.cpp/releases/download/b4846/signed-llama.xcframework.zip",
     checksum: "db3b13169df8870375f212e6ac21194225f1c85f7911d595ab64c8c790068e0a"
 )
+let llamaCppDependency: Target.Dependency = .target(
+    name: "llama.cpp",
+    condition: .when(traits: ["Zenzai", "ZenzaiCPU"])
+)
 #endif
 targets.append(llamaCppTarget)
 targets.append(
@@ -166,10 +179,16 @@ targets.append(
         dependencies: [
             "SwiftUtils",
             .target(name: "EfficientNGram"),
-            .target(name: "llama.cpp", condition: .when(traits: ["Zenzai", "ZenzaiCPU"])),
+            llamaCppDependency,
             .product(name: "Collections", package: "swift-collections"),
         ],
-        swiftSettings: swiftSettings
+        swiftSettings: swiftSettings,
+        linkerSettings: [
+            .linkedLibrary("llama", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .linkedLibrary("ggml", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .linkedLibrary("ggml-base", .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"])),
+            .unsafeFlags(["-Llib/windows"], .when(platforms: [.windows], traits: ["Zenzai", "ZenzaiCPU"]))
+        ]
     )
 )
 

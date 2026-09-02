@@ -14,13 +14,13 @@ private final class SharedZenzCache: @unchecked Sendable {
         self.cache.countLimit = 1
     }
 
-    func zenz(resourceURL: URL) throws -> Zenz {
+    func zenz(resourceURL: URL, useGpu: Bool) throws -> Zenz {
         try self.lock.withLock {
-            let key = resourceURL.absoluteString as NSString
+            let key = "\(resourceURL.absoluteString)|gpu:\(useGpu)" as NSString
             if let cached = self.cache.object(forKey: key) {
                 return cached
             }
-            let zenz = try Zenz(resourceURL: resourceURL)
+            let zenz = try Zenz(resourceURL: resourceURL, useGpu: useGpu)
             self.cache.setObject(zenz, forKey: key)
             return zenz
         }
@@ -32,26 +32,28 @@ private final class SharedZenzCache: @unchecked Sendable {
 
 package final class Zenz {
     package var resourceURL: URL
+    package let useGpu: Bool
     private var zenzContext: ZenzContext?
     private let inferenceLock = NSLock()
 
-    package static func shared(resourceURL: URL) throws -> Zenz {
-        try SharedZenzCache.shared.zenz(resourceURL: resourceURL)
+    package static func shared(resourceURL: URL, useGpu: Bool = false) throws -> Zenz {
+        try SharedZenzCache.shared.zenz(resourceURL: resourceURL, useGpu: useGpu)
     }
 
-    init(resourceURL: URL) throws {
+    init(resourceURL: URL, useGpu: Bool = false) throws {
         self.resourceURL = resourceURL
+        self.useGpu = useGpu
         do {
             #if canImport(Darwin)
             if #available(iOS 16, macOS 13, *) {
-                self.zenzContext = try ZenzContext.createContext(path: resourceURL.path(percentEncoded: false))
+                self.zenzContext = try ZenzContext.createContext(path: resourceURL.path(percentEncoded: false), useGpu: useGpu)
             } else {
                 // this is not percent-encoded
-                self.zenzContext = try ZenzContext.createContext(path: resourceURL.path)
+                self.zenzContext = try ZenzContext.createContext(path: resourceURL.path, useGpu: useGpu)
             }
             #else
             // this is not percent-encoded
-            self.zenzContext = try ZenzContext.createContext(path: resourceURL.path)
+            self.zenzContext = try ZenzContext.createContext(path: resourceURL.path, useGpu: useGpu)
             #endif
             debug("Loaded model \(resourceURL.lastPathComponent)")
         } catch {

@@ -5,6 +5,9 @@ import llama
 #if canImport(Darwin)
 import Darwin
 #endif
+#if os(Windows)
+import WinSDK
+#endif
 
 import Algorithms
 import Foundation
@@ -270,10 +273,20 @@ final class ZenzaiMemoizationCache: @unchecked Sendable {
 /// KV cacheなどの可変状態は`ZenzContext`側に残し、モデルの重みとvocabularyだけを
 /// 共有することで、同じモデルを利用するConverterごとの再ロードを避ける。
 private final class SharedZenzModel {
-    init(path: String) throws {
+    init(path: String, useGpu: Bool = false) throws {
         ZenzBackend.initializeIfNeeded()
         var modelParams = llama_model_default_params()
         modelParams.use_mmap = true
+        var effectiveUseGpu = false
+        #if Zenzai && os(Windows)
+        effectiveUseGpu = useGpu
+        if effectiveUseGpu {
+            modelParams.n_gpu_layers = 999
+        } else {
+            modelParams.n_gpu_layers = 0
+            modelParams.split_mode = LLAMA_SPLIT_MODE_NONE
+        }
+        #endif
         #if ZenzaiCPU
         modelParams.n_gpu_layers = 0
         modelParams.split_mode = LLAMA_SPLIT_MODE_NONE
@@ -284,12 +297,23 @@ private final class SharedZenzModel {
         // NULL終端のCPU-onlyデバイスリストを渡す。`n_gpu_layers = 0`だけでは
         // llama.cppがMetalデバイスも列挙し、context生成時に初期化してしまう。
         var devices = [cpuDevice, nil]
-        let loadedModel = devices.withUnsafeMutableBufferPointer { buffer in
+        var loadedModel = devices.withUnsafeMutableBufferPointer { buffer in
             modelParams.devices = buffer.baseAddress
             return llama_model_load_from_file(path, modelParams)
         }
         #else
-        let loadedModel = llama_model_load_from_file(path, modelParams)
+        var loadedModel = llama_model_load_from_file(path, modelParams)
+        #endif
+        #if Zenzai && os(Windows)
+        if loadedModel == nil && effectiveUseGpu {
+            debug("Could not load model with Vulkan; falling back to CPU")
+            effectiveUseGpu = false
+            modelParams = llama_model_default_params()
+            modelParams.use_mmap = true
+            modelParams.n_gpu_layers = 0
+            modelParams.split_mode = LLAMA_SPLIT_MODE_NONE
+            loadedModel = llama_model_load_from_file(path, modelParams)
+        }
         #endif
         guard let model = loadedModel else {
             debug("Could not load model at \(path)")
@@ -302,6 +326,7 @@ private final class SharedZenzModel {
         }
         self.model = model
         self.vocab = vocab
+        self.useGpu = effectiveUseGpu
     }
 
     deinit {
@@ -310,6 +335,7 @@ private final class SharedZenzModel {
 
     let model: OpaquePointer
     let vocab: OpaquePointer
+    let useGpu: Bool
 }
 
 /// 同時に強参照するモデルを1個に制限する、プロセス共通のモデルキャッシュ。
@@ -323,13 +349,13 @@ private final class SharedZenzModelCache: @unchecked Sendable {
         self.cache.countLimit = 1
     }
 
-    func model(path: String) throws -> SharedZenzModel {
+    func model(path: String, useGpu: Bool = false) throws -> SharedZenzModel {
         try self.lock.withLock {
-            let key = path as NSString
+            let key = "\(path)|gpu:\(useGpu)" as NSString
             if let cached = self.cache.object(forKey: key) {
                 return cached
             }
-            let model = try SharedZenzModel(path: path)
+            let model = try SharedZenzModel(path: path, useGpu: useGpu)
             self.cache.setObject(model, forKey: key)
             return model
         }
@@ -343,6 +369,7 @@ final class ZenzContext {
     private let sharedModel: SharedZenzModel
     private var context: OpaquePointer
     private var batch: llama_batch
+    private let useGpu: Bool
     private var prevInputBySeq: [llama_seq_id: [llama_token]] = [:]
     private var prevPromptBySeq: [llama_seq_id: String] = [:]
 
@@ -354,6 +381,7 @@ final class ZenzContext {
         self.sharedModel = sharedModel
         self.context = context
         self.batch = llama_batch_init(512, 0, 1)
+        self.useGpu = sharedModel.useGpu
     }
 
     deinit {
@@ -430,14 +458,79 @@ final class ZenzContext {
     }
     #endif
 
-    static func createContext(path: String) throws -> ZenzContext {
-        let sharedModel = try SharedZenzModelCache.shared.model(path: path)
+    #if (Zenzai || ZenzaiCPU) && os(Windows)
+    /// llama.dll と同じディレクトリにある ggml バックエンド DLL を明示的にロードする。
+    /// 既定の DLL 検索順（カレントディレクトリを含む）に頼らないための処理。
+    private static func loadGgmlBackend(named dllName: String) -> Bool {
+        let llamaModule = "llama.dll".withCString(encodedAs: UTF16.self) {
+            GetModuleHandleW($0)
+        }
+        guard let llamaModule else {
+            debug("Could not find llama.dll while loading \(dllName)")
+            return false
+        }
+
+        var modulePathBuffer = [WCHAR](repeating: 0, count: Int(MAX_PATH))
+        let modulePathLength = modulePathBuffer.withUnsafeMutableBufferPointer {
+            GetModuleFileNameW(llamaModule, $0.baseAddress, DWORD($0.count))
+        }
+        guard modulePathLength > 0 && modulePathLength < modulePathBuffer.count else {
+            debug("Could not resolve llama.dll path while loading \(dllName)")
+            return false
+        }
+
+        let modulePath = modulePathBuffer.withUnsafeBufferPointer {
+            String(decoding: $0.prefix(Int(modulePathLength)), as: UTF16.self)
+        }
+        guard let separatorIndex = modulePath.lastIndex(where: { $0 == "\\" || $0 == "/" }) else {
+            debug("Could not resolve llama.dll directory while loading \(dllName)")
+            return false
+        }
+        let backendPath = "\(modulePath[..<separatorIndex])\\\(dllName)"
+
+        let backend = backendPath.withCString {
+            ggml_backend_load($0)
+        }
+        guard backend != nil else {
+            debug("Could not load \(dllName) at \(backendPath)")
+            return false
+        }
+        return true
+    }
+
+    // static let の遅延初期化はスレッドセーフに一度だけ実行されるため、
+    // ロックや可変フラグなしでプロセス内一回のロードを保証できる
+    private static let cpuBackendLoaded: Bool = loadGgmlBackend(named: "ggml-cpu.dll")
+    private static let vulkanBackendLoaded: Bool = loadGgmlBackend(named: "ggml-vulkan.dll")
+    #endif
+
+    static func createContext(path: String, useGpu: Bool = false) throws -> ZenzContext {
+        #if (Zenzai || ZenzaiCPU) && os(Windows)
+        if !Self.cpuBackendLoaded {
+            debug("CPU backend is not loaded; Zenzai model load will likely fail")
+        }
+        #endif
+        var effectiveUseGpu = false
+        #if Zenzai && os(Windows)
+        effectiveUseGpu = useGpu && Self.vulkanBackendLoaded
+        if useGpu && !effectiveUseGpu {
+            debug("Vulkan backend is not loaded; falling back to CPU")
+        }
+        #endif
+        var sharedModel = try SharedZenzModelCache.shared.model(path: path, useGpu: effectiveUseGpu)
         var params = ctx_params
         #if ZenzaiCPU
         // CPU 専用: KV / KQV 等の GPU オフロードを完全に無効化
         params.offload_kqv = false
         #endif
-        let context = llama_init_from_model(sharedModel.model, params)
+        var loadedContext = llama_init_from_model(sharedModel.model, params)
+        if loadedContext == nil && sharedModel.useGpu {
+            debug("Could not load context with Vulkan; falling back to CPU")
+            sharedModel = try SharedZenzModelCache.shared.model(path: path, useGpu: false)
+            params = ctx_params
+            loadedContext = llama_init_from_model(sharedModel.model, params)
+        }
+        let context = loadedContext
         guard let context else {
             debug("Could not load context!")
             throw ZenzError.couldNotLoadContext
@@ -447,6 +540,11 @@ final class ZenzContext {
     }
 
     func resetContext() throws {
+        #if (Zenzai || ZenzaiCPU) && os(Windows)
+        if !Self.cpuBackendLoaded {
+            debug("CPU backend is not loaded; Zenzai context reset will likely fail")
+        }
+        #endif
         llama_free(self.context)
         var params = Self.ctx_params
         #if ZenzaiCPU
