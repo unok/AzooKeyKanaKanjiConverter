@@ -17,7 +17,8 @@ var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/apple/swift-algorithms", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-collections", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-argument-parser", .upToNextMajor(from: "1.0.0")),
-    .package(url: "https://github.com/ensan-hcl/swift-tokenizers", from: "0.0.1")
+    // PATCHED: Use Windows-patched fork of swift-transformers (upstream-based)
+    .package(url: "https://github.com/unok/swift-tokenizers.git", branch: "windows-upstream-patch")
 ]
 
 var efficientNGramDependencies: [Target.Dependency] = [
