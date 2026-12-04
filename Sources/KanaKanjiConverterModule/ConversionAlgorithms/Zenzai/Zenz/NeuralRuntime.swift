@@ -32,16 +32,22 @@ final class NeuralRuntimeModel {
 
     private let api: azk_neural_api_v1
 
-    private static let cpuOnly: Bool = {
+    private let cpuOnly: Bool
+
+    private static func cpuOnly(useGpu: Bool) -> Bool {
         #if ZenzaiCPU
         true
+        #elseif os(Windows)
+        !useGpu
         #else
         false
         #endif
-    }()
+    }
 
-    init(path: String) throws {
-        guard let api = NeuralLibrary.shared.api, let handle = api.load_model(path, Self.cpuOnly) else {
+    init(path: String, useGpu: Bool = false) throws {
+        let cpuOnly = Self.cpuOnly(useGpu: useGpu)
+        self.cpuOnly = cpuOnly
+        guard let api = NeuralLibrary.shared.api, let handle = api.load_model(path, cpuOnly) else {
             throw ZenzError.couldNotLoadModel(path: path)
         }
         self.api = api
@@ -65,7 +71,7 @@ final class NeuralRuntimeModel {
     }
 
     func makeContext(threads: Int32) throws -> NeuralRuntimeContext {
-        guard let context = self.api.create_context(self.handle, threads, false, Self.cpuOnly) else {
+        guard let context = self.api.create_context(self.handle, threads, false, self.cpuOnly) else {
             throw ZenzError.couldNotLoadContext
         }
         return NeuralRuntimeContext(model: self, api: self.api, handle: context)

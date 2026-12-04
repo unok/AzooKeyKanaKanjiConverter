@@ -164,7 +164,12 @@ targets.append(.target(
     name: "CZenzBackend",
     dependencies: [.target(name: "llama.cpp", condition: .when(traits: zenzTraits))],
     cSettings: [.define("AZK_ZENZ_BACKEND_ENABLED", .when(traits: zenzTraits))],
-    linkerSettings: [.linkedLibrary("llama", .when(platforms: [.linux, .windows], traits: zenzTraits))]
+    linkerSettings: [
+        .linkedLibrary("llama", .when(platforms: [.linux, .windows], traits: zenzTraits)),
+        .linkedLibrary("ggml", .when(platforms: [.windows], traits: zenzTraits)),
+        .linkedLibrary("ggml-base", .when(platforms: [.windows], traits: zenzTraits)),
+        .unsafeFlags(["-L\(Context.packageDirectory)/lib/windows"], .when(platforms: [.windows], traits: zenzTraits))
+    ]
 ))
 #else
 targets.append(.target(name: "CZenzBackend"))

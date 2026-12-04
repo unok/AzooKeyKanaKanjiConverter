@@ -17,6 +17,9 @@ const azk_neural_api_v1 *azk_linked_neural_backend_v1(void) {
 #if defined(__APPLE__)
 #include <llama/llama.h>
 #include <llama/ggml-backend.h>
+#elif defined(_WIN32)
+#include "../llama.cpp/include/llama.h"
+#include "../llama.cpp/include/ggml-backend.h"
 #else
 #include "../llama.cpp/llama.h"
 #include "../llama.cpp/ggml-backend.h"
@@ -26,8 +29,10 @@ const azk_neural_api_v1 *azk_linked_neural_backend_v1(void) {
 #endif
 
 #include <stdlib.h>
+#include <string.h>
 #if defined(_WIN32)
 #include <windows.h>
+#include <wchar.h>
 #else
 #include <pthread.h>
 #endif
@@ -37,13 +42,56 @@ const azk_neural_api_v1 *azk_linked_neural_backend_v1(void) {
 struct azk_context {
     struct llama_context *llama;
     struct llama_batch batch;
+#if defined(_WIN32)
+    struct llama_model *fallback_model;
+#endif
 };
 
 #if defined(_WIN32)
+// Keep the public function table unchanged; Windows needs the path for a CPU retry.
+struct windows_model {
+    struct llama_model *llama;
+    char *path;
+    bool cpu_only;
+};
+
+static bool load_backend(const wchar_t *name) {
+    HMODULE module = GetModuleHandleW(L"llama.dll");
+    wchar_t path[32768];
+    DWORD length = module ? GetModuleFileNameW(module, path, 32768) : 0;
+    if (!length || length >= 32768) return false;
+    wchar_t *separator = wcsrchr(path, L'\\');
+    if (!separator || (size_t)(separator - path + 1) + wcslen(name) >= 32768) return false;
+    wcscpy(separator + 1, name);
+    int size = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
+    if (!size) return false;
+    char *utf8 = malloc(size);
+    if (!utf8) return false;
+    bool loaded = WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, size, NULL, NULL) != 0
+        && ggml_backend_load(utf8) != NULL;
+    free(utf8);
+    return loaded;
+}
+
+static BOOL CALLBACK initialize_vulkan(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once;
+    (void)context;
+    *(bool *)param = load_backend(L"ggml-vulkan.dll");
+    return TRUE;
+}
+
+static bool ensure_vulkan(void) {
+    static INIT_ONCE initialized = INIT_ONCE_STATIC_INIT;
+    static bool loaded;
+    InitOnceExecuteOnce(&initialized, initialize_vulkan, &loaded, NULL);
+    return loaded;
+}
+
 static BOOL CALLBACK initialize(PINIT_ONCE once, PVOID param, PVOID *context) {
     (void)once;
     (void)param;
     (void)context;
+    load_backend(L"ggml-cpu.dll");
     llama_backend_init();
     return TRUE;
 }
@@ -59,7 +107,7 @@ static void initialize_backend(void) {
 }
 #endif
 
-static azk_model *load_model(const char *path, bool cpu_only) {
+static struct llama_model *load_llama_model(const char *path, bool cpu_only) {
     initialize_backend();
     struct llama_model_params params = llama_model_default_params();
     params.use_mmap = true;
@@ -73,6 +121,9 @@ static azk_model *load_model(const char *path, bool cpu_only) {
         params.n_gpu_layers = 0;
         params.split_mode = LLAMA_SPLIT_MODE_NONE;
     }
+#if defined(_WIN32)
+    if (!cpu_only) params.n_gpu_layers = 999;
+#endif
     struct llama_model *model = llama_model_load_from_file(path, params);
     if (!model) {
         return NULL;
@@ -81,15 +132,55 @@ static azk_model *load_model(const char *path, bool cpu_only) {
         llama_model_free(model);
         return NULL;
     }
+    return model;
+}
+
+static azk_model *load_model(const char *path, bool cpu_only) {
+#if defined(_WIN32)
+    initialize_backend();
+    if (!cpu_only && !ensure_vulkan()) cpu_only = true;
+    struct llama_model *llama = load_llama_model(path, cpu_only);
+    if (!llama && !cpu_only) {
+        cpu_only = true;
+        llama = load_llama_model(path, true);
+    }
+    if (!llama) return NULL;
+    struct windows_model *model = calloc(1, sizeof(*model));
+    char *copy = malloc(strlen(path) + 1);
+    if (!model || !copy) {
+        free(model);
+        free(copy);
+        llama_model_free(llama);
+        return NULL;
+    }
+    strcpy(copy, path);
+    model->llama = llama;
+    model->path = copy;
+    model->cpu_only = cpu_only;
     return (azk_model *)model;
+#else
+    return (azk_model *)load_llama_model(path, cpu_only);
+#endif
+}
+
+static struct llama_model *model_handle(const azk_model *model) {
+#if defined(_WIN32)
+    return ((const struct windows_model *)model)->llama;
+#else
+    return (struct llama_model *)model;
+#endif
 }
 
 static void free_model(azk_model *model) {
-    llama_model_free((struct llama_model *)model);
+    llama_model_free(model_handle(model));
+#if defined(_WIN32)
+    free(((struct windows_model *)model)->path);
+    free(model);
+#endif
 }
 
 static const struct llama_vocab *vocab(const azk_model *model) {
-    return llama_model_get_vocab((const struct llama_model *)model);
+    return llama_model_get_vocab(model_handle(model));
 }
 
 static int32_t vocab_size(const azk_model *model) {
@@ -113,6 +204,11 @@ static int32_t token_piece(const azk_model *model, int32_t token, char *buffer, 
 }
 
 static azk_context *create_context(azk_model *model, int32_t threads, bool recurrent_history, bool cpu_only) {
+#if defined(_WIN32)
+    const struct windows_model *windows = (const struct windows_model *)model;
+    cpu_only = cpu_only || windows->cpu_only;
+    struct llama_model *fallback_model = NULL;
+#endif
     struct llama_context_params params = llama_context_default_params();
     params.n_ctx = 512;
     params.n_batch = AZK_BATCH_SIZE;
@@ -125,16 +221,34 @@ static azk_context *create_context(azk_model *model, int32_t threads, bool recur
     }
     params.flash_attn = true;
     params.n_ubatch = 64;
-    struct llama_context *llama = llama_init_from_model((struct llama_model *)model, params);
+    struct llama_context *llama = llama_init_from_model(model_handle(model), params);
+#if defined(_WIN32)
+    if (!llama && !cpu_only) {
+        fallback_model = load_llama_model(windows->path, true);
+        if (fallback_model) {
+            params.offload_kqv = false;
+            llama = llama_init_from_model(fallback_model, params);
+        }
+    }
+#endif
     if (!llama) {
+#if defined(_WIN32)
+        if (fallback_model) llama_model_free(fallback_model);
+#endif
         return NULL;
     }
     azk_context *context = malloc(sizeof(*context));
     if (!context) {
         llama_free(llama);
+#if defined(_WIN32)
+        if (fallback_model) llama_model_free(fallback_model);
+#endif
         return NULL;
     }
     context->llama = llama;
+#if defined(_WIN32)
+    context->fallback_model = fallback_model;
+#endif
     context->batch = llama_batch_init(AZK_BATCH_SIZE, 0, 1);
     return context;
 }
@@ -142,6 +256,9 @@ static azk_context *create_context(azk_model *model, int32_t threads, bool recur
 static void free_context(azk_context *context) {
     llama_batch_free(context->batch);
     llama_free(context->llama);
+#if defined(_WIN32)
+    if (context->fallback_model) llama_model_free(context->fallback_model);
+#endif
     free(context);
 }
 
